@@ -19,11 +19,11 @@ const GITHUB_WEB: &str = "https://github.com";
 
 const TEMPLATE_REPOS: &[TemplateRepo] = &[
     TemplateRepo {
-        repo: "zemelLeong/knota-fold",
+        repo: "knota-lab/knota-fold",
         target_dir: "knota-fold",
     },
     TemplateRepo {
-        repo: "zemelLeong/knota-studio",
+        repo: "knota-lab/knota-studio",
         target_dir: "knota-studio",
     },
 ];
