@@ -2,7 +2,12 @@
 name = "knota-dev"
 version = "0.1.0"
 edition = "2021"
-publish = false
+description = "Development scaffold CLI for Knota projects"
+license = "Apache-2.0"
+repository = "https://github.com/knota-lab/knota-dev"
+readme = "README.md"
+keywords = ["knota", "scaffold", "cli"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 base64 = "0.22"
