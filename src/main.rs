@@ -56,11 +56,11 @@ fn run() -> Result<(), String> {
 
     match command.as_str() {
         "new" => {
-            let Some(project_dir) = args.next() else {
-                return Err("missing project directory: `knota-dev new <project-dir>`".to_string());
+            let Some(project_name) = args.next() else {
+                return Err("missing project name: `knota-dev new <project-name>`".to_string());
             };
             let options = parse_new_options(args.collect())?;
-            create_project(Path::new(&project_dir), &options)
+            create_project(&project_name, &options)
         }
         "doctor" => {
             let dir = args
@@ -83,12 +83,12 @@ fn print_usage() {
 knota-dev
 
 Usage:
-  knota-dev new <project-dir> [--offline] [--branch <branch>]
+  knota-dev new <project-name> [--root <dir>] [--offline] [--branch <branch>]
   knota-dev doctor [project-dir]
 
 This is a project scaffold CLI, not a runtime process manager. It creates a
-project shell with a generated .env.example. Copy .env.example to .env and
-start Docker/backend/frontend yourself."
+project shell and rewrites knota-fold/docker/.env.example with generated
+secrets. Copy that file to knota-fold/docker/.env before starting services."
     );
 }
 
@@ -96,6 +96,13 @@ start Docker/backend/frontend yourself."
 struct NewOptions {
     offline: bool,
     fallback_branch: String,
+    root_dir: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+struct ProjectInfo {
+    display_name: String,
+    compose_name: String,
 }
 
 #[derive(Debug)]
@@ -119,6 +126,7 @@ struct GitHubTag {
 fn parse_new_options(args: Vec<String>) -> Result<NewOptions, String> {
     let mut offline = false;
     let mut fallback_branch = DEFAULT_BRANCH.to_string();
+    let mut root_dir = None;
     let mut iter = args.into_iter();
 
     while let Some(arg) = iter.next() {
@@ -132,6 +140,15 @@ fn parse_new_options(args: Vec<String>) -> Result<NewOptions, String> {
                     return Err("`--branch` cannot be empty".to_string());
                 }
             }
+            "--root" => {
+                let dir = iter
+                    .next()
+                    .ok_or_else(|| "`--root` requires a directory".to_string())?;
+                if dir.trim().is_empty() {
+                    return Err("`--root` cannot be empty".to_string());
+                }
+                root_dir = Some(PathBuf::from(dir));
+            }
             other => return Err(format!("unknown option for `new`: {other}")),
         }
     }
@@ -139,10 +156,15 @@ fn parse_new_options(args: Vec<String>) -> Result<NewOptions, String> {
     Ok(NewOptions {
         offline,
         fallback_branch,
+        root_dir,
     })
 }
 
-fn create_project(project_dir: &Path, options: &NewOptions) -> Result<(), String> {
+fn create_project(project_name: &str, options: &NewOptions) -> Result<(), String> {
+    let project = resolve_project_info(project_name)?;
+    let root_dir = resolve_root_dir(options)?;
+    let project_dir = root_dir.join(&project.display_name);
+
     if project_dir.exists() {
         return Err(format!(
             "target directory already exists: {}",
@@ -150,29 +172,30 @@ fn create_project(project_dir: &Path, options: &NewOptions) -> Result<(), String
         ));
     }
 
-    fs::create_dir_all(project_dir.join("docker"))
-        .map_err(|err| format!("failed to create project directories: {err}"))?;
+    fs::create_dir_all(&project_dir)
+        .map_err(|err| format!("failed to create project directory: {err}"))?;
 
-    let env_values = generated_env_values();
-    write_file(
-        &project_dir.join(".env.example"),
-        &render_env_example(&env_values),
-    )?;
     write_file(&project_dir.join(".gitignore"), GITIGNORE)?;
-    write_file(&project_dir.join("README.md"), README)?;
     write_file(
-        &project_dir.join("docker").join("docker-compose.yml"),
-        DOCKER_COMPOSE,
+        &project_dir.join("README.md"),
+        &render_project_readme(&project),
     )?;
 
     let installs = if options.offline {
-        create_offline_placeholders(project_dir)?;
+        create_offline_placeholders(&project_dir)?;
         Vec::new()
     } else {
-        install_template_repos(project_dir, &options.fallback_branch)?
+        install_template_repos(&project_dir, &options.fallback_branch)?
     };
 
-    println!("created project {}", project_dir.display());
+    configure_backend_compose(&project_dir, &project)?;
+    let env_generated = configure_backend_env_example(&project_dir, &project)?;
+
+    println!(
+        "created project {} ({})",
+        project.display_name,
+        project_dir.display()
+    );
     for install in installs {
         println!(
             "installed {} into {} from {}",
@@ -182,12 +205,115 @@ fn create_project(project_dir: &Path, options: &NewOptions) -> Result<(), String
     if options.offline {
         println!("created offline placeholders for knota-fold and knota-studio");
     }
-    println!("generated random local secrets in .env.example");
+    if env_generated {
+        println!("generated random local secrets in knota-fold/docker/.env.example");
+    } else {
+        println!(
+            "skipped .env.example generation because backend template is unavailable in offline mode"
+        );
+    }
     println!("next:");
     println!("  cd {}", project_dir.display());
-    println!("  cp .env.example .env");
-    println!("  docker compose --env-file .env -f docker/docker-compose.yml up -d");
+    if env_generated {
+        println!("  cp knota-fold/docker/.env.example knota-fold/docker/.env");
+        println!(
+            "  docker compose --env-file knota-fold/docker/.env -f knota-fold/docker/docker-compose.yml up -d"
+        );
+    } else {
+        println!("  place knota-fold backend into ./knota-fold, then rerun without --offline");
+    }
     Ok(())
+}
+
+fn resolve_root_dir(options: &NewOptions) -> Result<PathBuf, String> {
+    options.root_dir.clone().map_or_else(
+        || env::current_dir().map_err(|err| format!("failed to resolve current directory: {err}")),
+        |path| {
+            if path.exists() && !path.is_dir() {
+                Err(format!("root is not a directory: {}", path.display()))
+            } else {
+                Ok(path)
+            }
+        },
+    )
+}
+
+fn resolve_project_info(project_name: &str) -> Result<ProjectInfo, String> {
+    let display_name = project_name.trim().to_string();
+    if display_name.is_empty() {
+        return Err("project name cannot be empty".to_string());
+    }
+    if display_name.contains(['/', '\\']) {
+        return Err(
+            "project name cannot contain path separators; run the command from the parent directory"
+                .to_string(),
+        );
+    }
+
+    let compose_name = slugify_compose_project_name(&display_name);
+    if compose_name.is_empty() {
+        return Err(format!(
+            "project name `{display_name}` cannot be converted to a valid compose project name; use an ASCII directory name"
+        ));
+    }
+
+    Ok(ProjectInfo {
+        display_name,
+        compose_name,
+    })
+}
+
+fn configure_backend_compose(project_dir: &Path, project: &ProjectInfo) -> Result<(), String> {
+    let compose_path = project_dir
+        .join("knota-fold")
+        .join("docker")
+        .join("docker-compose.yml");
+    if !compose_path.is_file() {
+        return Ok(());
+    }
+
+    let content = fs::read_to_string(&compose_path)
+        .map_err(|err| format!("failed to read {}: {err}", compose_path.display()))?;
+    let updated = replace_compose_name(&content, &project.compose_name);
+    write_file(&compose_path, &updated)
+}
+
+fn configure_backend_env_example(
+    project_dir: &Path,
+    project: &ProjectInfo,
+) -> Result<bool, String> {
+    let env_path = project_dir
+        .join("knota-fold")
+        .join("docker")
+        .join(".env.example");
+    if !env_path.is_file() {
+        return Ok(false);
+    }
+
+    let content = fs::read_to_string(&env_path)
+        .map_err(|err| format!("failed to read {}: {err}", env_path.display()))?;
+    let values = generated_env_values(project);
+    let updated = render_env_example_from_template(&content, &values);
+    write_file(&env_path, &updated)?;
+    Ok(true)
+}
+
+fn replace_compose_name(content: &str, compose_name: &str) -> String {
+    let mut lines = content.lines();
+    let Some(first_line) = lines.next() else {
+        return format!("name: {compose_name}\n");
+    };
+
+    if first_line.trim_start().starts_with("name:") {
+        let rest = lines.collect::<Vec<_>>().join("\n");
+        if rest.is_empty() {
+            format!("name: {compose_name}\n")
+        } else {
+            format!("name: {compose_name}\n{rest}\n")
+        }
+    } else {
+        format!("name: {compose_name}\n{content}")
+    }
 }
 
 fn create_offline_placeholders(project_dir: &Path) -> Result<(), String> {
@@ -350,27 +476,16 @@ fn extract_zip_archive(bytes: &[u8], target_dir: &Path) -> Result<(), String> {
 fn doctor(project_dir: &Path) -> Result<(), String> {
     let mut failed = false;
 
-    let env_example = project_dir.join(".env.example");
-    if env_example.is_file() {
-        let env_values = read_env_file(&env_example)?;
-        if let Err(err) = reject_weak_env_values(".env.example", &env_values) {
-            failed = true;
-            println!("FAIL {err}");
-        } else {
-            println!("OK   .env.example has no known weak default values");
-        }
-    } else {
-        println!("WARN .env.example not found");
-    }
-
-    let env_file = project_dir.join(".env");
-    if env_file.is_file() {
-        let env_values = read_env_file(&env_file)?;
-        if let Err(err) = reject_weak_env_values(".env", &env_values) {
-            failed = true;
-            println!("FAIL {err}");
-        } else {
-            println!("OK   .env has no known weak default values");
+    for env_path in env_files(project_dir) {
+        if env_path.is_file() {
+            let label = env_path.display().to_string();
+            let env_values = read_env_file(&env_path)?;
+            if let Err(err) = reject_weak_env_values(&label, &env_values) {
+                failed = true;
+                println!("FAIL {err}");
+            } else {
+                println!("OK   {label} has no known weak default values");
+            }
         }
     }
 
@@ -396,11 +511,13 @@ fn doctor(project_dir: &Path) -> Result<(), String> {
     }
 }
 
-fn generated_env_values() -> BTreeMap<&'static str, String> {
+fn generated_env_values(project: &ProjectInfo) -> BTreeMap<&'static str, String> {
     let postgres_password = random_base64url(32);
     let redis_password = random_base64url(32);
 
     BTreeMap::from([
+        ("KNOTA_PROJECT_NAME", project.display_name.clone()),
+        ("COMPOSE_PROJECT_NAME", project.compose_name.clone()),
         ("POSTGRES_DB", "knota_fold".to_string()),
         ("POSTGRES_USER", "knota".to_string()),
         ("POSTGRES_PASSWORD", postgres_password.clone()),
@@ -438,18 +555,79 @@ fn generated_env_values() -> BTreeMap<&'static str, String> {
     ])
 }
 
-fn render_env_example(values: &BTreeMap<&str, String>) -> String {
+fn render_env_example_from_template(
+    template: &str,
+    values: &BTreeMap<&'static str, String>,
+) -> String {
+    let mut seen = BTreeMap::new();
     let mut out = String::new();
-    out.push_str("# Generated by knota-dev. Copy this file to .env before starting.\n");
+
+    out.push_str("# Generated by knota-dev from knota-fold/docker/.env.example.\n");
     out.push_str("# Values are generated per project. Do not reuse leaked files.\n\n");
-    for (key, value) in values {
-        out.push_str(key);
-        out.push('=');
-        out.push('"');
-        out.push_str(&escape_env_value(value));
-        out.push_str("\"\n");
+
+    for line in template.lines() {
+        if let Some((key, _)) = parse_env_assignment(line) {
+            if let Some(value) = values.get(key) {
+                out.push_str(key);
+                out.push('=');
+                out.push_str(&format_env_value(value));
+                out.push('\n');
+                seen.insert(key, true);
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
     }
+
+    let missing: Vec<_> = values
+        .keys()
+        .filter(|key| !seen.contains_key(**key))
+        .collect();
+    if !missing.is_empty() {
+        out.push_str("\n# --------------------------------------------------\n");
+        out.push_str("# Generated by knota-dev\n");
+        out.push_str("# --------------------------------------------------\n");
+        for key in missing {
+            if let Some(value) = values.get(key) {
+                out.push_str(key);
+                out.push('=');
+                out.push_str(&format_env_value(value));
+                out.push('\n');
+            }
+        }
+    }
+
     out
+}
+
+fn parse_env_assignment(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (key, value) = trimmed.split_once('=')?;
+    let key = key.trim();
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+    {
+        return None;
+    }
+    Some((key, value.trim()))
+}
+
+fn format_env_value(value: &str) -> String {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '#'))
+    {
+        format!("\"{}\"", escape_env_value(value))
+    } else {
+        value.to_string()
+    }
 }
 
 fn read_env_file(path: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -527,7 +705,9 @@ fn scan_compose(content: &str) -> Vec<String> {
 
 fn compose_files(project_dir: &Path) -> Vec<PathBuf> {
     [
-        "docker/docker-compose.yml",
+        "knota-fold/docker/docker-compose.yml",
+        "knota-fold/docker/docker-compose.staging.yml",
+        "knota-fold/docker/docker-compose.prod.yml",
         "docker/docker-compose.staging.yml",
         "docker/docker-compose.prod.yml",
         "docker-compose.yml",
@@ -535,6 +715,19 @@ fn compose_files(project_dir: &Path) -> Vec<PathBuf> {
     .into_iter()
     .map(|file| project_dir.join(file))
     .filter(|path| path.is_file())
+    .collect()
+}
+
+fn env_files(project_dir: &Path) -> Vec<PathBuf> {
+    [
+        "knota-fold/docker/.env.example",
+        "knota-fold/docker/.env",
+        ".env.example",
+        ".env",
+    ]
+    .iter()
+    .map(|file| project_dir.join(file))
+    .filter(|file| file.is_file())
     .collect()
 }
 
@@ -570,31 +763,82 @@ fn escape_env_value(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+fn slugify_compose_project_name(name: &str) -> String {
+    let mut slug = String::new();
+    let mut previous_dash = false;
+
+    for ch in name.trim().chars() {
+        let mapped = if ch.is_ascii_alphanumeric() {
+            Some(ch.to_ascii_lowercase())
+        } else if matches!(ch, '-' | '_' | ' ' | '.') {
+            Some('-')
+        } else {
+            None
+        };
+
+        if let Some(mapped) = mapped {
+            if mapped == '-' {
+                if !slug.is_empty() && !previous_dash {
+                    slug.push(mapped);
+                    previous_dash = true;
+                }
+            } else {
+                slug.push(mapped);
+                previous_dash = false;
+            }
+        }
+    }
+
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+
+    if slug
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_ascii_alphanumeric())
+    {
+        slug.insert_str(0, "knota-");
+    }
+
+    slug
+}
+
 const GITIGNORE: &str = "\
 .env
 .env.*
 !.env.example
+knota-fold/docker/.env
+!knota-fold/docker/.env.example
 data/
 node_modules/
 target/
 ";
 
-const README: &str = "\
-# Knota Project
+fn render_project_readme(project: &ProjectInfo) -> String {
+    format!(
+        "\
+# {display_name}
 
 ## Start
 
 ```bash
-cp .env.example .env
-docker compose --env-file .env -f docker/docker-compose.yml up -d
+cp knota-fold/docker/.env.example knota-fold/docker/.env
+docker compose --env-file knota-fold/docker/.env -f knota-fold/docker/docker-compose.yml up -d
 ```
 
-Place or clone `knota-fold` backend into `./knota-fold` and `knota-studio`
-frontend into `./knota-studio`, then start them with their normal commands.
+Compose project name: `{compose_name}`.
+
+`knota-fold` contains the Docker Compose files under `./knota-fold/docker`.
+`knota-studio` contains the frontend app under `./knota-studio`.
 
 By default infrastructure ports bind to `127.0.0.1`. To expose them to a LAN,
 edit `KNOTA_BIND_ADDR` in `.env` explicitly.
-";
+",
+        display_name = project.display_name,
+        compose_name = project.compose_name
+    )
+}
 
 const BACKEND_PLACEHOLDER: &str = "\
 # Backend
@@ -608,97 +852,52 @@ const FRONTEND_PLACEHOLDER: &str = "\
 Place or clone the `knota-studio` frontend project here.
 ";
 
-const DOCKER_COMPOSE: &str = r#"name: knota-dev
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-services:
-  db_postgres:
-    image: postgres:15.8-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
-      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
-    ports:
-      - "${KNOTA_BIND_ADDR:-127.0.0.1}:5432:5432"
-    volumes:
-      - ${DATA_DIR:-./data/docker}/pg:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:?POSTGRES_USER is required} -d ${POSTGRES_DB:?POSTGRES_DB is required}"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
+    #[test]
+    fn replace_compose_name_updates_existing_name() {
+        let content = "name: knota-dev\n\nservices:\n  db:\n    image: postgres\n";
 
-  redis:
-    image: redis:7.4.2-alpine
-    restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"]
-    ports:
-      - "${KNOTA_BIND_ADDR:-127.0.0.1}:6379:6379"
-    volumes:
-      - ${DATA_DIR:-./data/docker}/redis:/data
-    healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"$REDIS_PASSWORD\" --no-auth-warning ping | grep PONG"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
+        let updated = replace_compose_name(content, "my-knota-app");
 
-  minio:
-    image: quay.io/minio/minio:latest
-    restart: unless-stopped
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: ${S3_ACCESS_KEY:?S3_ACCESS_KEY is required}
-      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:?S3_SECRET_KEY is required}
-      MINIO_REGION_NAME: ${S3_REGION:-us-east-1}
-    ports:
-      - "${KNOTA_BIND_ADDR:-127.0.0.1}:9000:9000"
-      - "${KNOTA_BIND_ADDR:-127.0.0.1}:9001:9001"
-    volumes:
-      - ${DATA_DIR:-./data/docker}/minio:/data
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
+        assert_eq!(
+            updated,
+            "name: my-knota-app\n\nservices:\n  db:\n    image: postgres\n"
+        );
+    }
 
-  minio-init:
-    image: minio/mc:latest
-    restart: "no"
-    depends_on:
-      minio:
-        condition: service_healthy
-    entrypoint:
-      - /bin/sh
-      - -ec
-      - |
-        mc alias set local http://minio:9000 "${S3_ACCESS_KEY:?S3_ACCESS_KEY is required}" "${S3_SECRET_KEY:?S3_SECRET_KEY is required}"
-        mc mb --ignore-existing "local/${S3_BUCKET:?S3_BUCKET is required}"
-        mc mb --ignore-existing "local/${S3_TEST_BUCKET:?S3_TEST_BUCKET is required}"
+    #[test]
+    fn replace_compose_name_inserts_missing_name() {
+        let content = "services:\n  db:\n    image: postgres\n";
 
-  qdrant:
-    image: qdrant/qdrant:latest
-    restart: unless-stopped
-    ports:
-      - "${KNOTA_BIND_ADDR:-127.0.0.1}:6333:6333"
-      - "${KNOTA_BIND_ADDR:-127.0.0.1}:6334:6334"
-    volumes:
-      - ${DATA_DIR:-./data/docker}/qdrant:/qdrant/storage
-    environment:
-      QDRANT__SERVICE__GRPC_PORT: 6334
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:6333/healthz"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
+        let updated = replace_compose_name(content, "my-knota-app");
 
-  mailpit:
-    image: axllent/mailpit:latest
-    restart: unless-stopped
-    ports:
-      - "${KNOTA_BIND_ADDR:-127.0.0.1}:1025:1025"
-      - "${KNOTA_BIND_ADDR:-127.0.0.1}:8025:8025"
-"#;
+        assert_eq!(
+            updated,
+            "name: my-knota-app\nservices:\n  db:\n    image: postgres\n"
+        );
+    }
+
+    #[test]
+    fn render_env_example_from_template_replaces_known_keys_and_appends_new_keys() {
+        let template = "\
+POSTGRES_PASSWORD=change-me
+S3_ACCESS_KEY=minioadmin
+UNMANAGED_VALUE=keep-me
+";
+        let values = BTreeMap::from([
+            ("POSTGRES_PASSWORD", "generated-db".to_string()),
+            ("S3_ACCESS_KEY", "generated-s3".to_string()),
+            ("COMPOSE_PROJECT_NAME", "my-knota-app".to_string()),
+        ]);
+
+        let rendered = render_env_example_from_template(template, &values);
+
+        assert!(rendered.contains("POSTGRES_PASSWORD=generated-db\n"));
+        assert!(rendered.contains("S3_ACCESS_KEY=generated-s3\n"));
+        assert!(rendered.contains("UNMANAGED_VALUE=keep-me\n"));
+        assert!(rendered.contains("COMPOSE_PROJECT_NAME=my-knota-app\n"));
+    }
+}
